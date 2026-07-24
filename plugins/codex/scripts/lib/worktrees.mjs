@@ -69,7 +69,7 @@ function copyWorktreeIncludes(repoRoot, worktreePath) {
 export function ensureTaskWorktree(repoRoot, name, { ref = null } = {}) {
   const repoName = path.basename(repoRoot);
   const slug = slugify(name);
-  const worktreePath = path.join(resolveWorktreeHome(), repoName, slug);
+  const worktreePath = path.join(resolveWorktreeHome(), slug, repoName);
 
   if (fs.existsSync(worktreePath)) {
     const gitFile = path.join(worktreePath, ".git");
@@ -88,15 +88,15 @@ export function ensureTaskWorktree(repoRoot, name, { ref = null } = {}) {
 
 export function listTaskWorktrees(repoRoot) {
   const repoName = path.basename(repoRoot);
-  const dir = path.join(resolveWorktreeHome(), repoName);
-  if (!fs.existsSync(dir)) {
+  const home = resolveWorktreeHome();
+  if (!fs.existsSync(home)) {
     return [];
   }
   return fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .readdirSync(home, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(home, entry.name, repoName)))
     .map((entry) => {
-      const worktreePath = path.join(dir, entry.name);
+      const worktreePath = path.join(home, entry.name, repoName);
       let head = null;
       try {
         head = git(worktreePath, ["rev-parse", "--short", "HEAD"]);

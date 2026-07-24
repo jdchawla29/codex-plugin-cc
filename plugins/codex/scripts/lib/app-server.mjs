@@ -399,7 +399,8 @@ class DaemonCodexAppServerClient extends AppServerClientBase {
             "Sec-WebSocket-Version: 13\r\n\r\n"
         );
       });
-      this.socket.on("data", (chunk) => {
+      this.socket.on("data", (data) => {
+        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data, "latin1");
         if (!this.upgraded) {
           const text = chunk.toString("latin1");
           const headerEnd = text.indexOf("\r\n\r\n");

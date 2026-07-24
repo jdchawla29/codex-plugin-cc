@@ -1,16 +1,16 @@
 {
-  "name": "openai-codex",
+  "name": "codex-app",
   "owner": {
     "name": "OpenAI"
   },
   "metadata": {
-    "description": "Codex plugins to use in Claude Code for delegation and code review.",
+    "description": "Codex app-server plugin for Claude Code: shared daemon sessions, worktrees, environments, approvals.",
     "version": "1.0.6"
   },
   "plugins": [
     {
-      "name": "codex",
-      "description": "Use Codex from Claude Code to review code or delegate tasks.",
+      "name": "codex-app",
+      "description": "Drive the Codex app-server daemon from Claude Code.",
       "version": "1.0.6",
       "author": {
         "name": "OpenAI"

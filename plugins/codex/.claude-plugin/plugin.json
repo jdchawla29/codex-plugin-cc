@@ -1,7 +1,7 @@
 {
-  "name": "codex",
+  "name": "codex-app",
   "version": "1.0.6",
-  "description": "Use Codex from Claude Code to review code or delegate tasks.",
+  "description": "Drive the Codex app-server daemon from Claude Code: shared sessions, worktrees, environments, approvals.",
   "author": {
     "name": "OpenAI"
   }
