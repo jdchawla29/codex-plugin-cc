@@ -76,7 +76,7 @@ function buildThreadParams(cwd, options = {}) {
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true
   };
-  if (options.approvalPolicy && options.approvalPolicy !== "never") {
+  if (options.routeApprovalsToUser && options.approvalPolicy && options.approvalPolicy !== "never") {
     params.approvalsReviewer = "user";
   }
   if (options.useLocalEnvironment) {
@@ -97,7 +97,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only"
   };
-  if (options.approvalPolicy && options.approvalPolicy !== "never") {
+  if (options.routeApprovalsToUser && options.approvalPolicy && options.approvalPolicy !== "never") {
     params.approvalsReviewer = "user";
   }
   return params;
@@ -1199,6 +1199,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         model: options.model,
         sandbox: options.sandbox,
         approvalPolicy: options.approvalPolicy,
+        routeApprovalsToUser: options.routeApprovalsToUser,
         ephemeral: false
       });
       threadId = response.thread.id;
@@ -1208,6 +1209,7 @@ export async function runAppServerTurn(cwd, options = {}) {
         model: options.model,
         sandbox: options.sandbox,
         approvalPolicy: options.approvalPolicy,
+        routeApprovalsToUser: options.routeApprovalsToUser,
         ephemeral: options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null,
         useLocalEnvironment: options.useLocalEnvironment ?? false,
@@ -1241,17 +1243,20 @@ export async function runAppServerTurn(cwd, options = {}) {
       throw new Error("A prompt is required for this Codex run.");
     }
 
+    const turnParams = {
+      threadId,
+      input: buildTurnInput(prompt),
+      model: options.model ?? null,
+      effort: options.effort ?? null,
+      outputSchema: options.outputSchema ?? null
+    };
+    if (options.sandboxPolicy) {
+      turnParams.sandboxPolicy = options.sandboxPolicy;
+    }
     const turnState = await captureTurn(
       client,
       threadId,
-      () =>
-        client.request("turn/start", {
-          threadId,
-          input: buildTurnInput(prompt),
-          model: options.model ?? null,
-          effort: options.effort ?? null,
-          outputSchema: options.outputSchema ?? null
-        }),
+      () => client.request("turn/start", turnParams),
       { onProgress: options.onProgress }
     );
 

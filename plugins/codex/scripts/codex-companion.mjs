@@ -511,9 +511,11 @@ async function executeTaskRun(request) {
     request.onProgress?.(update);
   };
 
-  const approvalPolicy = request.approvalPolicy ?? "never";
+  const explicitApprovals = Boolean(request.approvalPolicy);
+  const approvalPolicy =
+    request.approvalPolicy ?? (request.worktreePath && request.write ? "on-request" : "never");
   const onApprovalRequest =
-    approvalPolicy !== "never" && request.jobId
+    explicitApprovals && approvalPolicy !== "never" && request.jobId
       ? createJobApprovalBroker(workspaceRoot, request.jobId, { onProgress: request.onProgress })
       : null;
 
@@ -525,7 +527,9 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     approvalPolicy,
+    routeApprovalsToUser: explicitApprovals,
     onApprovalRequest,
+    sandboxPolicy: request.sandboxPolicy ?? null,
     onProgress: onProgressWithTitle,
     useLocalEnvironment: Boolean(request.useLocalEnvironment),
     runtimeWorkspaceRoots: request.worktreePath ? [request.worktreePath] : null,
@@ -644,7 +648,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, worktreePath, useLocalEnvironment, approvalPolicy, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, worktreePath, useLocalEnvironment, approvalPolicy, sandboxPolicy, jobId }) {
   return {
     cwd,
     model,
@@ -656,6 +660,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threa
     worktreePath: worktreePath ?? null,
     useLocalEnvironment: Boolean(useLocalEnvironment),
     approvalPolicy: approvalPolicy ?? null,
+    sandboxPolicy: sandboxPolicy ?? null,
     jobId
   };
 }
@@ -830,6 +835,14 @@ async function handleTask(argv) {
     worktree = ensureTaskWorktree(workspaceRoot, options.worktree, { ref: options["worktree-ref"] ?? null });
     cwd = worktree.path;
   }
+  const sandboxPolicy =
+    worktree && Boolean(options.write)
+      ? {
+          type: "workspaceWrite",
+          writableRoots: [worktree.path, path.join(workspaceRoot, ".git")],
+          networkAccess: true
+        }
+      : null;
   const useLocalEnvironment = Boolean(options.env);
   if (useLocalEnvironment) {
     const environment = readLocalEnvironment(cwd) ?? (worktree ? readLocalEnvironment(workspaceRoot) : null);
@@ -877,6 +890,7 @@ async function handleTask(argv) {
       worktreePath: worktree?.path ?? null,
       useLocalEnvironment,
       approvalPolicy,
+      sandboxPolicy,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
@@ -899,6 +913,7 @@ async function handleTask(argv) {
         worktreePath: worktree?.path ?? null,
         useLocalEnvironment,
         approvalPolicy,
+        sandboxPolicy,
         jobId: job.id,
         onProgress: progress
       }),
