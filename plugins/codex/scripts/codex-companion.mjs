@@ -11,6 +11,7 @@ import {
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
     findLatestTaskThread,
+    generateTaskThreadTitle,
     getCodexAuthStatus,
     getCodexAvailability,
     getSessionRuntimeStatus,
@@ -493,6 +494,23 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last / --thread <id>.");
   }
 
+  let titlePromise = null;
+  const onProgressWithTitle = (update) => {
+    if (
+      !titlePromise &&
+      typeof update === "object" &&
+      update?.threadId &&
+      !resumeThreadId &&
+      request.prompt
+    ) {
+      titlePromise = generateTaskThreadTitle(workspaceRoot, {
+        prompt: request.prompt,
+        threadId: update.threadId
+      }).catch(() => null);
+    }
+    request.onProgress?.(update);
+  };
+
   const approvalPolicy = request.approvalPolicy ?? "never";
   const onApprovalRequest =
     approvalPolicy !== "never" && request.jobId
@@ -508,12 +526,16 @@ async function executeTaskRun(request) {
     sandbox: request.write ? "workspace-write" : "read-only",
     approvalPolicy,
     onApprovalRequest,
-    onProgress: request.onProgress,
+    onProgress: onProgressWithTitle,
     useLocalEnvironment: Boolean(request.useLocalEnvironment),
     runtimeWorkspaceRoots: request.worktreePath ? [request.worktreePath] : null,
     persistThread: true,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
+
+  if (titlePromise) {
+    await Promise.race([titlePromise, new Promise((resolve) => setTimeout(resolve, 20000))]);
+  }
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.error?.message ?? result.stderr ?? "";

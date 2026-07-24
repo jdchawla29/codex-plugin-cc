@@ -987,6 +987,42 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
+export async function generateTaskThreadTitle(cwd, { prompt, threadId }) {
+  const client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+  try {
+    const { thread } = await client.request("thread/start", {
+      cwd,
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      ephemeral: true,
+      serviceName: SERVICE_NAME
+    });
+    const state = await captureTurn(client, thread.id, () =>
+      client.request("turn/start", {
+        threadId: thread.id,
+        input: buildTurnInput(
+          `Write a concise 3-6 word title for this coding task, in sentence case, no quotes or trailing punctuation. Reply with the title only.
+
+Task:
+${String(prompt).slice(0, 600)}`
+        ),
+        effort: "low"
+      })
+    );
+    const title = String(state.lastAgentMessage ?? "")
+      .split(/\r?\n/)[0]
+      .replace(/^["'`]+|["'`.]+$/g, "")
+      .trim()
+      .slice(0, 60);
+    if (title) {
+      await client.request("thread/name/set", { threadId, name: title });
+    }
+    return title || null;
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
 export async function listAppServerThreads(cwd, { limit = 25, cursor = null, archived = null, searchTerm = null } = {}) {
   return withAppServer(cwd, async (client) => {
     const response = await client.request("thread/list", {
