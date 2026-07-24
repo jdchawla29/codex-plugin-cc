@@ -40,7 +40,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
-import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
+import {
+  BROKER_BUSY_RPC_CODE,
+  BROKER_ENDPOINT_ENV,
+  CodexAppServerClient,
+  daemonSocketExists,
+  resolveDaemonAttachMode,
+  resolveDaemonSocketPath
+} from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
@@ -904,6 +911,15 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
+  if (resolveDaemonAttachMode(env) !== "spawn" && daemonSocketExists(env)) {
+    return {
+      mode: "daemon",
+      label: "shared daemon",
+      detail: "Attached to the running Codex app-server daemon; sessions are shared with the Codex desktop app.",
+      endpoint: `unix:${resolveDaemonSocketPath(env)}`
+    };
+  }
+
   const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
   if (endpoint) {
     return {

@@ -7,8 +7,11 @@
  * @typedef {import("./app-server-protocol").CodexAppServerClientOptions} CodexAppServerClientOptions
  * @typedef {import("./app-server-protocol").InitializeCapabilities} InitializeCapabilities
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
@@ -21,6 +24,25 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+export const DAEMON_ATTACH_ENV = "CODEX_APP_ATTACH";
+
+export function resolveDaemonSocketPath(env = process.env) {
+  const codexHome = path.resolve(env?.CODEX_HOME || path.join(os.homedir(), ".codex"));
+  return path.join(codexHome, "app-server-control", "app-server-control.sock");
+}
+
+export function resolveDaemonAttachMode(env = process.env, options = {}) {
+  const raw = options.attachMode ?? env?.[DAEMON_ATTACH_ENV] ?? "auto";
+  return raw === "daemon" || raw === "spawn" ? raw : "auto";
+}
+
+export function daemonSocketExists(env = process.env) {
+  try {
+    return fs.statSync(resolveDaemonSocketPath(env)).isSocket();
+  } catch {
+    return false;
+  }
+}
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
@@ -332,8 +354,172 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 }
 
+class DaemonCodexAppServerClient extends AppServerClientBase {
+  constructor(cwd, options = {}) {
+    super(cwd, options);
+    this.transport = "daemon";
+    this.socketPath = options.daemonSocketPath ?? resolveDaemonSocketPath(options.env);
+    this.upgraded = false;
+    this.frameBuffer = Buffer.alloc(0);
+    this.fragmentPayload = null;
+  }
+
+  async initialize() {
+    await new Promise((resolve, reject) => {
+      this.socket = net.createConnection({ path: this.socketPath });
+      this.socket.on("connect", () => {
+        const key = crypto.randomBytes(16).toString("base64");
+        this.socket.write(
+          "GET / HTTP/1.1\r\n" +
+            "Host: localhost\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Upgrade: websocket\r\n" +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+      });
+      this.socket.on("data", (chunk) => {
+        if (!this.upgraded) {
+          const text = chunk.toString("latin1");
+          const headerEnd = text.indexOf("\r\n\r\n");
+          if (headerEnd === -1 || !/^HTTP\/1\.1 101 /.test(text)) {
+            const error = createProtocolError(`codex app-server daemon rejected the WebSocket upgrade: ${text.split("\r\n")[0]}`);
+            reject(error);
+            this.handleExit(error);
+            this.socket.destroy();
+            return;
+          }
+          this.upgraded = true;
+          this.frameBuffer = chunk.subarray(headerEnd + 4);
+          this.drainFrames();
+          resolve(undefined);
+          return;
+        }
+        this.frameBuffer = Buffer.concat([this.frameBuffer, chunk]);
+        this.drainFrames();
+      });
+      this.socket.on("error", (error) => {
+        if (!this.exitResolved) {
+          reject(error);
+        }
+        this.handleExit(error);
+      });
+      this.socket.on("close", () => {
+        this.handleExit(this.exitError);
+      });
+    });
+
+    await this.request("initialize", {
+      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+    });
+    this.notify("initialized", {});
+  }
+
+  drainFrames() {
+    while (this.frameBuffer.length >= 2) {
+      const first = this.frameBuffer[0];
+      const fin = (first & 0x80) !== 0;
+      const opcode = first & 0x0f;
+      let payloadLength = this.frameBuffer[1] & 0x7f;
+      let offset = 2;
+      if (payloadLength === 126) {
+        if (this.frameBuffer.length < 4) return;
+        payloadLength = this.frameBuffer.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLength === 127) {
+        if (this.frameBuffer.length < 10) return;
+        payloadLength = Number(this.frameBuffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      if (this.frameBuffer.length < offset + payloadLength) return;
+      const payload = this.frameBuffer.subarray(offset, offset + payloadLength);
+      this.frameBuffer = this.frameBuffer.subarray(offset + payloadLength);
+
+      if (opcode === 0x1 || opcode === 0x0) {
+        this.fragmentPayload = this.fragmentPayload ? Buffer.concat([this.fragmentPayload, payload]) : Buffer.from(payload);
+        if (fin) {
+          const text = this.fragmentPayload.toString("utf8");
+          this.fragmentPayload = null;
+          this.handleLine(text);
+        }
+      } else if (opcode === 0x9) {
+        this.sendFrame(payload, 0xa);
+      } else if (opcode === 0x8) {
+        this.handleExit(this.exitError);
+        this.socket.end();
+      }
+    }
+  }
+
+  sendFrame(payload, opcode = 0x1) {
+    const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+    const mask = crypto.randomBytes(4);
+    let header;
+    if (data.length < 126) {
+      header = Buffer.alloc(2);
+      header[1] = 0x80 | data.length;
+    } else if (data.length < 65536) {
+      header = Buffer.alloc(4);
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(data.length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(data.length), 2);
+    }
+    header[0] = 0x80 | opcode;
+    const masked = Buffer.from(data);
+    for (let i = 0; i < masked.length; i += 1) {
+      masked[i] ^= mask[i % 4];
+    }
+    this.socket.write(Buffer.concat([header, mask, masked]));
+  }
+
+  async close() {
+    if (this.closed) {
+      await this.exitPromise;
+      return;
+    }
+
+    this.closed = true;
+    if (this.socket && !this.socket.destroyed) {
+      try {
+        this.sendFrame(Buffer.alloc(0), 0x8);
+      } catch {
+        // socket may already be torn down; close below regardless
+      }
+      this.socket.end();
+    }
+    await this.exitPromise;
+  }
+
+  sendMessage(message) {
+    if (!this.socket || !this.upgraded) {
+      throw new Error("codex app-server daemon connection is not connected.");
+    }
+    this.sendFrame(JSON.stringify(message));
+  }
+}
+
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
+    const attachMode = resolveDaemonAttachMode(options.env ?? process.env, options);
+    if (attachMode !== "spawn" && daemonSocketExists(options.env ?? process.env)) {
+      const client = new DaemonCodexAppServerClient(cwd, options);
+      try {
+        await client.initialize();
+        return client;
+      } catch (error) {
+        await client.close().catch(() => {});
+        if (attachMode === "daemon") {
+          throw error;
+        }
+      }
+    } else if (attachMode === "daemon") {
+      throw new Error(`codex app-server daemon socket not found at ${resolveDaemonSocketPath(options.env ?? process.env)}.`);
+    }
+
     let brokerEndpoint = null;
     if (!options.disableBroker) {
       brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
