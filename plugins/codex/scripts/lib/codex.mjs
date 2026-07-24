@@ -68,7 +68,7 @@ function cleanCodexStderr(stderr) {
 
 /** @returns {ThreadStartParams} */
 function buildThreadParams(cwd, options = {}) {
-  return {
+  const params = {
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
@@ -76,6 +76,13 @@ function buildThreadParams(cwd, options = {}) {
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true
   };
+  if (options.useLocalEnvironment) {
+    params.environments = [{ environmentId: "local", cwd }];
+  }
+  if (options.runtimeWorkspaceRoots?.length) {
+    params.runtimeWorkspaceRoots = options.runtimeWorkspaceRoots;
+  }
+  return params;
 }
 
 /** @returns {ThreadResumeParams} */
@@ -1157,7 +1164,9 @@ export async function runAppServerTurn(cwd, options = {}) {
         model: options.model,
         sandbox: options.sandbox,
         ephemeral: options.persistThread ? false : true,
-        threadName: options.persistThread ? options.threadName : options.threadName ?? null
+        threadName: options.persistThread ? options.threadName : options.threadName ?? null,
+        useLocalEnvironment: options.useLocalEnvironment ?? false,
+        runtimeWorkspaceRoots: options.runtimeWorkspaceRoots ?? null
       });
       threadId = response.thread.id;
     }

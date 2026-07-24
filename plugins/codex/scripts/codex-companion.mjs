@@ -54,6 +54,7 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { ensureTaskWorktree } from "./lib/worktrees.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
   renderNativeReviewResult,
@@ -83,7 +84,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh|--thread <id>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh|--thread <id>] [--worktree <name>] [--worktree-ref <ref>] [--env] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
       "  node scripts/codex-companion.mjs sessions [--limit <n>] [--search <text>] [--archived] [--json]",
       "  node scripts/codex-companion.mjs steer <job-id> <guidance text> [--json]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
@@ -496,6 +497,8 @@ async function executeTaskRun(request) {
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
+    useLocalEnvironment: Boolean(request.useLocalEnvironment),
+    runtimeWorkspaceRoots: request.worktreePath ? [request.worktreePath] : null,
     persistThread: true,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
@@ -607,7 +610,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, worktreePath, useLocalEnvironment, jobId }) {
   return {
     cwd,
     model,
@@ -616,6 +619,8 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threa
     write,
     resumeLast,
     threadId: threadId ?? null,
+    worktreePath: worktreePath ?? null,
+    useLocalEnvironment: Boolean(useLocalEnvironment),
     jobId
   };
 }
@@ -768,18 +773,28 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread", "worktree", "worktree-ref"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "env"],
     aliasMap: {
       m: "model"
     }
   });
 
-  const cwd = resolveCommandCwd(options);
+  let cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
   const effort = normalizeReasoningEffort(options.effort);
   const prompt = readTaskPrompt(cwd, options, positionals);
+
+  let worktree = null;
+  if (options.worktree) {
+    worktree = ensureTaskWorktree(workspaceRoot, options.worktree, { ref: options["worktree-ref"] ?? null });
+    cwd = worktree.path;
+  }
+  const useLocalEnvironment = Boolean(options.env);
+  if (useLocalEnvironment && !fs.existsSync(path.join(cwd, ".codex", "environments", "environment.toml"))) {
+    throw new Error(`--env requires ${path.join(cwd, ".codex/environments/environment.toml")}; this repo has no local environment config.`);
+  }
 
   const threadId = options.thread ?? null;
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -809,6 +824,8 @@ async function handleTask(argv) {
       write,
       resumeLast,
       threadId,
+      worktreePath: worktree?.path ?? null,
+      useLocalEnvironment,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
@@ -828,6 +845,8 @@ async function handleTask(argv) {
         write,
         resumeLast,
         threadId,
+        worktreePath: worktree?.path ?? null,
+        useLocalEnvironment,
         jobId: job.id,
         onProgress: progress
       }),
