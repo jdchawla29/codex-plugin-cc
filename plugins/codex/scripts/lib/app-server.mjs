@@ -99,6 +99,10 @@ class AppServerClientBase {
     this.notificationHandler = handler;
   }
 
+  setServerRequestHandler(handler) {
+    this.serverRequestHandler = handler;
+  }
+
   /**
    * @template {AppServerMethod} M
    * @param {M} method
@@ -176,6 +180,23 @@ class AppServerClientBase {
   }
 
   handleServerRequest(message) {
+    if (this.serverRequestHandler) {
+      Promise.resolve()
+        .then(() => this.serverRequestHandler(message))
+        .then((result) => {
+          if (result === undefined) {
+            throw new Error("unhandled");
+          }
+          this.sendMessage({ id: message.id, result });
+        })
+        .catch(() => {
+          this.sendMessage({
+            id: message.id,
+            error: buildJsonRpcError(-32601, `Unsupported server request: ${message.method}`)
+          });
+        });
+      return;
+    }
     this.sendMessage({
       id: message.id,
       error: buildJsonRpcError(-32601, `Unsupported server request: ${message.method}`)

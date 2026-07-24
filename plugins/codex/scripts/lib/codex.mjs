@@ -76,6 +76,9 @@ function buildThreadParams(cwd, options = {}) {
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true
   };
+  if (options.approvalPolicy && options.approvalPolicy !== "never") {
+    params.approvalsReviewer = "user";
+  }
   if (options.useLocalEnvironment) {
     params.environments = [{ environmentId: "local", cwd }];
   }
@@ -87,13 +90,17 @@ function buildThreadParams(cwd, options = {}) {
 
 /** @returns {ThreadResumeParams} */
 function buildResumeParams(threadId, cwd, options = {}) {
-  return {
+  const params = {
     threadId,
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only"
   };
+  if (options.approvalPolicy && options.approvalPolicy !== "never") {
+    params.approvalsReviewer = "user";
+  }
+  return params;
 }
 
 /** @returns {UserInput[]} */
@@ -1155,6 +1162,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       const response = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        approvalPolicy: options.approvalPolicy,
         ephemeral: false
       });
       threadId = response.thread.id;
@@ -1163,6 +1171,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       const response = await startThread(client, cwd, {
         model: options.model,
         sandbox: options.sandbox,
+        approvalPolicy: options.approvalPolicy,
         ephemeral: options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null,
         useLocalEnvironment: options.useLocalEnvironment ?? false,
@@ -1174,6 +1183,22 @@ export async function runAppServerTurn(cwd, options = {}) {
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
       threadId
     });
+
+    if (options.onApprovalRequest) {
+      client.setServerRequestHandler(async (message) => {
+        const kind =
+          message.method === "item/commandExecution/requestApproval"
+            ? "commandExecution"
+            : message.method === "item/fileChange/requestApproval"
+              ? "fileChange"
+              : null;
+        if (!kind) {
+          return undefined;
+        }
+        const decision = await options.onApprovalRequest({ kind, params: message.params ?? {} });
+        return { decision };
+      });
+    }
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";
     if (!prompt) {

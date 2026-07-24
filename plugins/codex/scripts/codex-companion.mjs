@@ -54,6 +54,7 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { APPROVAL_POLICIES, createJobApprovalBroker, listPendingApprovals, writeApprovalDecision } from "./lib/approvals.mjs";
 import { localEnvironmentConfigPath, readLocalEnvironment, runEnvironmentSetup } from "./lib/environments.mjs";
 import { ensureTaskWorktree } from "./lib/worktrees.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -85,9 +86,11 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh|--thread <id>] [--worktree <name>] [--worktree-ref <ref>] [--env] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh|--thread <id>] [--worktree <name>] [--worktree-ref <ref>] [--env] [--approvals <never|on-request|on-failure|untrusted>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
       "  node scripts/codex-companion.mjs sessions [--limit <n>] [--search <text>] [--archived] [--json]",
       "  node scripts/codex-companion.mjs steer <job-id> <guidance text> [--json]",
+      "  node scripts/codex-companion.mjs approve <job-id> [--request <key>] [--session] [--json]",
+      "  node scripts/codex-companion.mjs deny <job-id> [--request <key>] [--json]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -490,6 +493,12 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last / --thread <id>.");
   }
 
+  const approvalPolicy = request.approvalPolicy ?? "never";
+  const onApprovalRequest =
+    approvalPolicy !== "never" && request.jobId
+      ? createJobApprovalBroker(workspaceRoot, request.jobId, { onProgress: request.onProgress })
+      : null;
+
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -497,6 +506,8 @@ async function executeTaskRun(request) {
     model: request.model,
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
+    approvalPolicy,
+    onApprovalRequest,
     onProgress: request.onProgress,
     useLocalEnvironment: Boolean(request.useLocalEnvironment),
     runtimeWorkspaceRoots: request.worktreePath ? [request.worktreePath] : null,
@@ -611,7 +622,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, worktreePath, useLocalEnvironment, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, worktreePath, useLocalEnvironment, approvalPolicy, jobId }) {
   return {
     cwd,
     model,
@@ -622,6 +633,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threa
     threadId: threadId ?? null,
     worktreePath: worktreePath ?? null,
     useLocalEnvironment: Boolean(useLocalEnvironment),
+    approvalPolicy: approvalPolicy ?? null,
     jobId
   };
 }
@@ -778,7 +790,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread", "worktree", "worktree-ref"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread", "worktree", "worktree-ref", "approvals"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "env"],
     aliasMap: {
       m: "model"
@@ -805,6 +817,11 @@ async function handleTask(argv) {
     runEnvironmentSetup(cwd, environment, {
       onProgress: (message) => process.stderr.write(`${message}\n`)
     });
+  }
+
+  const approvalPolicy = options.approvals ?? null;
+  if (approvalPolicy && !APPROVAL_POLICIES.has(approvalPolicy)) {
+    throw new Error(`Unsupported --approvals "${approvalPolicy}". Use never, on-request, on-failure, or untrusted.`);
   }
 
   const threadId = options.thread ?? null;
@@ -837,6 +854,7 @@ async function handleTask(argv) {
       threadId,
       worktreePath: worktree?.path ?? null,
       useLocalEnvironment,
+      approvalPolicy,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
@@ -858,6 +876,7 @@ async function handleTask(argv) {
         threadId,
         worktreePath: worktree?.path ?? null,
         useLocalEnvironment,
+        approvalPolicy,
         jobId: job.id,
         onProgress: progress
       }),
@@ -957,6 +976,33 @@ async function handleSteer(argv) {
     status: "steered"
   };
   outputCommandResult(payload, renderSteerReport(payload), options.json);
+}
+
+async function handleApprovalDecision(argv, decision) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "request"],
+    booleanOptions: ["json", "session"]
+  });
+
+  const [reference] = positionals;
+  const workspaceRoot = resolveCommandWorkspace(options);
+  const { job } = resolveCancelableJob(workspaceRoot, reference ?? null);
+  const pending = listPendingApprovals(workspaceRoot, job.id);
+  let requestKey = options.request ?? null;
+  if (!requestKey) {
+    if (pending.length === 1) {
+      requestKey = pending[0].requestKey;
+    } else if (pending.length === 0) {
+      throw new Error(`Job ${job.id} has no pending approvals.`);
+    } else {
+      throw new Error(`Job ${job.id} has ${pending.length} pending approvals; pass --request <key>. Pending: ${pending.map((p) => p.requestKey).join(", ")}`);
+    }
+  }
+
+  const effectiveDecision = decision === "accept" && options.session ? "acceptForSession" : decision;
+  writeApprovalDecision(workspaceRoot, job.id, requestKey, effectiveDecision);
+  const payload = { jobId: job.id, requestKey, decision: effectiveDecision };
+  outputCommandResult(payload, `Recorded ${effectiveDecision} for ${job.id} (${requestKey}).\n`, options.json);
 }
 
 async function handleTransfer(argv) {
@@ -1191,6 +1237,12 @@ async function main() {
       break;
     case "result":
       handleResult(argv);
+      break;
+    case "approve":
+      await handleApprovalDecision(argv, "accept");
+      break;
+    case "deny":
+      await handleApprovalDecision(argv, "decline");
       break;
     case "sessions":
       await handleSessions(argv);
