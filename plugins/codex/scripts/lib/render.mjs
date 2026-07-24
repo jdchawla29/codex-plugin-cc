@@ -463,3 +463,31 @@ export function renderCancelReport(job) {
 
   return `${lines.join("\n").trimEnd()}\n`;
 }
+
+export function renderSessionsReport(report) {
+  const lines = [`Codex sessions (${report.count}${report.nextCursor ? ", more available" : ""}):`];
+  if (!report.sessions.length) {
+    lines.push("  (none)");
+  }
+  for (const session of report.sessions) {
+    const name = session.name || session.preview || "(unnamed)";
+    const status = session.status ? ` [${session.status}]` : "";
+    const flags = session.ephemeral ? " (ephemeral)" : "";
+    lines.push(`- ${session.id}${status}${flags}`);
+    lines.push(`    ${name}`);
+    if (session.cwd) {
+      lines.push(`    cwd: ${session.cwd}${session.updatedAt ? `  updated: ${session.updatedAt}` : ""}`);
+    }
+  }
+  lines.push("");
+  lines.push("Resume in Claude: task --thread <id>. Open interactively: codex resume <id>.");
+  return `${lines.join("\n")}\n`;
+}
+
+export function renderSteerReport(report) {
+  return [
+    `Steered job ${report.jobId} (thread ${report.threadId}, turn ${report.turnId}).`,
+    `Guidance: ${report.guidance}`,
+    ""
+  ].join("\n");
+}

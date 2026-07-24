@@ -973,6 +973,32 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
+export async function listAppServerThreads(cwd, { limit = 25, cursor = null, archived = null, searchTerm = null } = {}) {
+  return withAppServer(cwd, async (client) => {
+    const response = await client.request("thread/list", {
+      limit,
+      cursor,
+      archived,
+      searchTerm
+    });
+    return {
+      threads: Array.isArray(response?.data) ? response.data : [],
+      nextCursor: response?.nextCursor ?? null
+    };
+  });
+}
+
+export async function steerAppServerTurn(cwd, { threadId, turnId, text }) {
+  return withAppServer(cwd, async (client) => {
+    await client.request("turn/steer", {
+      threadId,
+      expectedTurnId: turnId,
+      input: buildTurnInput(text)
+    });
+    return { threadId, turnId };
+  });
+}
+
 export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
   if (!threadId || !turnId) {
     return {

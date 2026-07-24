@@ -16,10 +16,12 @@ import {
     getSessionRuntimeStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
+    listAppServerThreads,
     parseStructuredOutput,
     readOutputSchema,
     runAppServerReview,
-    runAppServerTurn
+    runAppServerTurn,
+    steerAppServerTurn
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
@@ -60,7 +62,9 @@ import {
   renderCancelReport,
   renderJobStatusReport,
   renderSetupReport,
+  renderSessionsReport,
   renderStatusReport,
+  renderSteerReport,
   renderTaskResult
 } from "./lib/render.mjs";
 
@@ -79,7 +83,9 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh|--thread <id>] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs sessions [--limit <n>] [--search <text>] [--archived] [--json]",
+      "  node scripts/codex-companion.mjs steer <job-id> <guidance text> [--json]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -467,8 +473,8 @@ async function executeTaskRun(request) {
     resumeLast: request.resumeLast
   });
 
-  let resumeThreadId = null;
-  if (request.resumeLast) {
+  let resumeThreadId = request.threadId ?? null;
+  if (!resumeThreadId && request.resumeLast) {
     const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
     });
@@ -479,7 +485,7 @@ async function executeTaskRun(request) {
   }
 
   if (!request.prompt && !resumeThreadId) {
-    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
+    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last / --thread <id>.");
   }
 
   const result = await runAppServerTurn(workspaceRoot, {
@@ -601,7 +607,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, threadId, jobId }) {
   return {
     cwd,
     model,
@@ -609,6 +615,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
     prompt,
     write,
     resumeLast,
+    threadId: threadId ?? null,
     jobId
   };
 }
@@ -761,7 +768,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "thread"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
@@ -774,20 +781,24 @@ async function handleTask(argv) {
   const effort = normalizeReasoningEffort(options.effort);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
+  const threadId = options.thread ?? null;
   const resumeLast = Boolean(options["resume-last"] || options.resume);
   const fresh = Boolean(options.fresh);
   if (resumeLast && fresh) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
+  if (threadId && (resumeLast || fresh)) {
+    throw new Error("Choose either --thread <id> or --resume/--resume-last/--fresh.");
+  }
   const write = Boolean(options.write);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast: resumeLast || Boolean(threadId)
   });
 
   if (options.background) {
     ensureCodexAvailable(cwd);
-    requireTaskRequest(prompt, resumeLast);
+    requireTaskRequest(prompt, resumeLast || Boolean(threadId));
 
     const job = buildTaskJob(workspaceRoot, taskMetadata, write);
     const request = buildTaskRequest({
@@ -797,6 +808,7 @@ async function handleTask(argv) {
       prompt,
       write,
       resumeLast,
+      threadId,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(cwd, job, request);
@@ -815,11 +827,103 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        threadId,
         jobId: job.id,
         onProgress: progress
       }),
     { json: options.json }
   );
+}
+
+function normalizeThreadStatus(status) {
+  if (status == null) {
+    return null;
+  }
+  if (typeof status === "string") {
+    return status;
+  }
+  return status.type ?? status.state ?? JSON.stringify(status);
+}
+
+function normalizeThreadTimestamp(value) {
+  if (value == null) {
+    return null;
+  }
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric > 1e9) {
+    return new Date(numeric > 1e12 ? numeric : numeric * 1000).toISOString();
+  }
+  return String(value);
+}
+
+async function handleSessions(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["limit", "search", "cwd"],
+    booleanOptions: ["json", "archived"]
+  });
+
+  const workspaceRoot = resolveCommandWorkspace(options);
+  ensureCodexAvailable(workspaceRoot);
+
+  const limit = options.limit ? Math.max(1, Number.parseInt(options.limit, 10) || 25) : 25;
+  const { threads, nextCursor } = await listAppServerThreads(workspaceRoot, {
+    limit,
+    archived: options.archived ? true : null,
+    searchTerm: options.search ?? null
+  });
+
+  const payload = {
+    workspaceRoot,
+    count: threads.length,
+    nextCursor,
+    sessions: threads.map((thread) => ({
+      id: thread.id,
+      name: thread.name ?? null,
+      status: normalizeThreadStatus(thread.status),
+      cwd: thread.cwd ?? null,
+      ephemeral: Boolean(thread.ephemeral),
+      source: thread.threadSource ?? thread.source ?? null,
+      preview: shorten(thread.preview ?? "", 120),
+      updatedAt: normalizeThreadTimestamp(thread.updatedAt)
+    }))
+  };
+  outputCommandResult(payload, renderSessionsReport(payload), options.json);
+}
+
+async function handleSteer(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+
+  const [reference, ...guidanceParts] = positionals;
+  const text = guidanceParts.join(" ").trim();
+  if (!reference || !text) {
+    throw new Error("Usage: steer <job-id> <guidance text>");
+  }
+
+  const workspaceRoot = resolveCommandWorkspace(options);
+  ensureCodexAvailable(workspaceRoot);
+
+  const job = resolveCancelableJob(workspaceRoot, reference);
+  if (!job?.threadId || !job?.turnId) {
+    throw new Error(`Job ${job?.id ?? reference} has no active thread/turn to steer.`);
+  }
+
+  await steerAppServerTurn(workspaceRoot, {
+    threadId: job.threadId,
+    turnId: job.turnId,
+    text
+  });
+
+  const payload = {
+    jobId: job.id,
+    threadId: job.threadId,
+    turnId: job.turnId,
+    guidance: text,
+    status: "steered"
+  };
+  outputCommandResult(payload, renderSteerReport(payload), options.json);
 }
 
 async function handleTransfer(argv) {
@@ -1054,6 +1158,12 @@ async function main() {
       break;
     case "result":
       handleResult(argv);
+      break;
+    case "sessions":
+      await handleSessions(argv);
+      break;
+    case "steer":
+      await handleSteer(argv);
       break;
     case "task-resume-candidate":
       handleTaskResumeCandidate(argv);
