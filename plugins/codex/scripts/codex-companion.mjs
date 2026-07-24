@@ -54,6 +54,7 @@ import {
   runTrackedJob,
   SESSION_ID_ENV
 } from "./lib/tracked-jobs.mjs";
+import { localEnvironmentConfigPath, readLocalEnvironment, runEnvironmentSetup } from "./lib/environments.mjs";
 import { ensureTaskWorktree } from "./lib/worktrees.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
@@ -697,17 +698,21 @@ function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
+    pid: null,
     logFile,
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
+
+  const child = spawnDetachedTaskWorker(job.workspaceRoot, job.id);
+  const spawnedRecord = { ...queuedRecord, pid: child.pid ?? null };
+  writeJobFile(job.workspaceRoot, job.id, spawnedRecord);
+  upsertJob(job.workspaceRoot, spawnedRecord);
 
   return {
     payload: {
@@ -792,8 +797,14 @@ async function handleTask(argv) {
     cwd = worktree.path;
   }
   const useLocalEnvironment = Boolean(options.env);
-  if (useLocalEnvironment && !fs.existsSync(path.join(cwd, ".codex", "environments", "environment.toml"))) {
-    throw new Error(`--env requires ${path.join(cwd, ".codex/environments/environment.toml")}; this repo has no local environment config.`);
+  if (useLocalEnvironment) {
+    const environment = readLocalEnvironment(cwd) ?? (worktree ? readLocalEnvironment(workspaceRoot) : null);
+    if (!environment) {
+      throw new Error(`--env requires ${localEnvironmentConfigPath(cwd)}; this repo has no local environment config.`);
+    }
+    runEnvironmentSetup(cwd, environment, {
+      onProgress: (message) => process.stderr.write(`${message}\n`)
+    });
   }
 
   const threadId = options.thread ?? null;
@@ -924,21 +935,24 @@ async function handleSteer(argv) {
   const workspaceRoot = resolveCommandWorkspace(options);
   ensureCodexAvailable(workspaceRoot);
 
-  const job = resolveCancelableJob(workspaceRoot, reference);
-  if (!job?.threadId || !job?.turnId) {
+  const { job } = resolveCancelableJob(workspaceRoot, reference);
+  const stored = job?.id ? readStoredJob(workspaceRoot, job.id) : null;
+  const threadId = job?.threadId ?? stored?.threadId ?? null;
+  const turnId = job?.turnId ?? stored?.turnId ?? null;
+  if (!threadId || !turnId) {
     throw new Error(`Job ${job?.id ?? reference} has no active thread/turn to steer.`);
   }
 
   await steerAppServerTurn(workspaceRoot, {
-    threadId: job.threadId,
-    turnId: job.turnId,
+    threadId,
+    turnId,
     text
   });
 
   const payload = {
     jobId: job.id,
-    threadId: job.threadId,
-    turnId: job.turnId,
+    threadId,
+    turnId,
     guidance: text,
     status: "steered"
   };
